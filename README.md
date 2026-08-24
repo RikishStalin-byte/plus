@@ -28,4 +28,6 @@ npm start
 Test sync ✅
 ## Sync Test
 Repo is fully connected ✅
+##  Tagline
+More than code, it’s teamwork. 🚀
 
