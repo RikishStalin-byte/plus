@@ -25,4 +25,5 @@ git clone https://github.com/your-username/plus.git
 cd plus
 npm install
 npm start
+Test sync ✅
 
