@@ -26,4 +26,6 @@ cd plus
 npm install
 npm start
 Test sync ✅
+## Sync Test
+Repo is fully connected ✅
 
