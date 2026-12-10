@@ -1,0 +1,611 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AiConnectionStatus, PullRequestSummary } from "./types";
+import type { PullRequestDiffContext } from "./github";
+import { validateSummary } from "./validators";
+
+const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
+const DEFAULT_OLLAMA_MODEL = "llama3";
+const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const OLLAMA_TIMEOUT_MS = 240000;
+const DISK_CACHE_PATH = path.join(process.cwd(), ".plus-cache", "summaries.json");
+
+const LOCKFILE_NAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+]);
+
+interface OllamaTagsResponse {
+  models?: Array<{
+    name?: string;
+    model?: string;
+  }>;
+}
+
+declare global {
+  var __plusSummaryCache: Map<string, PullRequestSummary> | undefined;
+  var __plusSummaryCacheLoaded: boolean | undefined;
+  var __plusInFlightSummaries: Map<string, Promise<PullRequestSummary>> | undefined;
+}
+
+function getSummaryCache(): Map<string, PullRequestSummary> {
+  if (!globalThis.__plusSummaryCache) {
+    globalThis.__plusSummaryCache = new Map<string, PullRequestSummary>();
+  }
+
+  if (!globalThis.__plusSummaryCacheLoaded) {
+    globalThis.__plusSummaryCacheLoaded = true;
+    try {
+      if (fs.existsSync(DISK_CACHE_PATH)) {
+        const raw = fs.readFileSync(DISK_CACHE_PATH, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        for (const [key, val] of Object.entries(parsed)) {
+          const valid = validateSummary(val);
+          if (valid) {
+            globalThis.__plusSummaryCache.set(key, valid);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt or inaccessible disk cache
+    }
+  }
+
+  return globalThis.__plusSummaryCache;
+}
+
+function persistSummaryCache(cache: Map<string, PullRequestSummary>): void {
+  try {
+    fs.mkdirSync(path.dirname(DISK_CACHE_PATH), { recursive: true });
+    const obj: Record<string, PullRequestSummary> = {};
+    for (const [key, val] of cache.entries()) {
+      obj[key] = val;
+    }
+    fs.writeFileSync(DISK_CACHE_PATH, JSON.stringify(obj, null, 2), "utf8");
+  } catch {
+    // Non-fatal on read-only/ephemeral filesystems (e.g. serverless)
+  }
+}
+
+export function getInFlightSummaryMap(): Map<string, Promise<PullRequestSummary>> {
+  if (!globalThis.__plusInFlightSummaries) {
+    globalThis.__plusInFlightSummaries = new Map<string, Promise<PullRequestSummary>>();
+  }
+  return globalThis.__plusInFlightSummaries;
+}
+
+export function getCachedSummary(
+  repository: string,
+  number: number,
+  updatedAt?: string
+): PullRequestSummary | null {
+  const cache = getSummaryCache();
+  if (updatedAt) {
+    const exact = cache.get(`${repository}#${number}@${updatedAt}`);
+    if (exact) return exact;
+  }
+  return cache.get(`${repository}#${number}`) ?? null;
+}
+
+export function setCachedSummary(
+  repository: string,
+  number: number,
+  summary: PullRequestSummary,
+  updatedAt?: string
+): void {
+  const cache = getSummaryCache();
+  cache.set(`${repository}#${number}`, summary);
+  if (updatedAt) {
+    cache.set(`${repository}#${number}@${updatedAt}`, summary);
+  }
+  persistSummaryCache(cache);
+}
+
+async function checkOllamaAvailability(): Promise<{
+  reachable: boolean;
+  model: string | null;
+  error?: string;
+}> {
+  const baseUrl = (process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_URL).replace(/\/$/, "");
+  const preferredModel = process.env.OLLAMA_MODEL?.trim() || DEFAULT_OLLAMA_MODEL;
+
+  try {
+    const response = await fetch(`${baseUrl}/api/tags`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(1500),
+    });
+
+    if (!response.ok) {
+      return {
+        reachable: false,
+        model: null,
+        error: `Ollama responded with status ${response.status}`,
+      };
+    }
+
+    const data = (await response.json()) as OllamaTagsResponse;
+    const installed = (data.models ?? [])
+      .map((m) => m.name || m.model || "")
+      .filter((name) => name.length > 0);
+
+    if (installed.length === 0) {
+      return {
+        reachable: false,
+        model: null,
+        error: "Ollama is running but no models are installed.",
+      };
+    }
+
+    const matched =
+      installed.find((m) => m === preferredModel || m.startsWith(`${preferredModel}:`)) ??
+      installed[0];
+
+    return {
+      reachable: true,
+      model: matched,
+    };
+  } catch {
+    return {
+      reachable: false,
+      model: null,
+      error: "Local Ollama service is not running.",
+    };
+  }
+}
+
+export async function checkAiStatus(): Promise<AiConnectionStatus> {
+  const forcedProvider = process.env.AI_PROVIDER?.trim().toLowerCase();
+  const openaiKey = process.env.OPENAI_API_KEY?.trim();
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (forcedProvider === "openai" || (!forcedProvider && openaiKey)) {
+    if (!openaiKey) {
+      return {
+        available: false,
+        provider: "openai",
+        model: null,
+        missingConfig: ["OPENAI_API_KEY"],
+        error: "AI_PROVIDER is set to openai, but OPENAI_API_KEY is missing.",
+      };
+    }
+    return {
+      available: true,
+      provider: "openai",
+      model: process.env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL,
+      missingConfig: [],
+    };
+  }
+
+  if (forcedProvider === "gemini" || (!forcedProvider && geminiKey)) {
+    if (!geminiKey) {
+      return {
+        available: false,
+        provider: "gemini",
+        model: null,
+        missingConfig: ["GEMINI_API_KEY"],
+        error: "AI_PROVIDER is set to gemini, but GEMINI_API_KEY is missing.",
+      };
+    }
+    return {
+      available: true,
+      provider: "gemini",
+      model: process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL,
+      missingConfig: [],
+    };
+  }
+
+  const ollama = await checkOllamaAvailability();
+  if (ollama.reachable && ollama.model) {
+    return {
+      available: true,
+      provider: "ollama",
+      model: ollama.model,
+      missingConfig: [],
+    };
+  }
+
+  return {
+    available: false,
+    provider: "none",
+    model: null,
+    missingConfig: ["OPENAI_API_KEY", "GEMINI_API_KEY", "OLLAMA_BASE_URL"],
+    error: ollama.error ?? "No AI provider configured or running.",
+  };
+}
+
+function isIgnoreRulesFile(filename: string): boolean {
+  const base = path.posix.basename(filename);
+  return base === ".gitignore" || base === ".dockerignore" || base === ".eslintignore";
+}
+
+function isLockfile(filename: string): boolean {
+  return LOCKFILE_NAMES.has(path.posix.basename(filename));
+}
+
+function isLowSignalPatchFile(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  const base = path.posix.basename(lower);
+  return (
+    isIgnoreRulesFile(base) ||
+    isLockfile(base) ||
+    base === "favicon.ico" ||
+    lower.endsWith(".svg") ||
+    lower.endsWith(".png") ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".ico")
+  );
+}
+
+function buildPrompt(input: {
+  repository: string;
+  number: number;
+  title: string;
+  author?: string;
+  branch?: { head: string; base: string };
+  body?: string;
+  diffContext?: PullRequestDiffContext | null;
+}): { prompt: string; diffIncompleteNote: string | null } {
+  const parts: string[] = [
+    "Summarize this GitHub PR factually in concise JSON.",
+    "Rules: Use ONLY facts in the data below. Never invent files/tests/details. .gitignore lists ignore patterns (like node_modules/ or .env), NOT added files—never claim node_modules or .env were added unless listed in Changed Files. If diff info is partial/unavailable, note that in technicalDetails.",
+    "",
+    `Repo: ${input.repository}`,
+    `PR #${input.number}: ${input.title}`,
+  ];
+
+  if (input.author) parts.push(`Author: ${input.author}`);
+  if (input.branch?.head || input.branch?.base) {
+    parts.push(`Branch: ${input.branch.head} -> ${input.branch.base}`);
+  }
+
+  const body = input.diffContext?.body || input.body;
+  if (body?.trim()) {
+    parts.push("", "Description:", body.trim().slice(0, 800));
+  }
+
+  let diffIncompleteNote: string | null = null;
+
+  if (!input.diffContext) {
+    diffIncompleteNote =
+      "Diff information is unavailable; summary is based on PR title and description metadata only.";
+    parts.push("", `Diff Status: ${diffIncompleteNote}`);
+  } else {
+    const files = input.diffContext.files;
+    const totalFiles = input.diffContext.changedFiles ?? files.length;
+
+    parts.push(
+      "",
+      `Changed Files (${files.length} of ${totalFiles}, +${input.diffContext.additions ?? 0}/-${input.diffContext.deletions ?? 0}):`
+    );
+
+    for (const file of files) {
+      const note = isIgnoreRulesFile(file.filename) ? " [git ignore rules]" : "";
+      parts.push(`- ${file.filename} (${file.status}, +${file.additions}/-${file.deletions})${note}`);
+    }
+
+    const patchCandidates = files.filter(
+      (file) => Boolean(file.patch) && !isLowSignalPatchFile(file.filename)
+    );
+    const maxPatches = 4;
+    const selectedPatches = patchCandidates.slice(0, maxPatches);
+
+    if (selectedPatches.length > 0) {
+      parts.push("", "Selected Patches:");
+      for (const file of selectedPatches) {
+        parts.push(`File: ${file.filename}`);
+        parts.push((file.patch ?? "").slice(0, 220));
+      }
+    }
+
+    const omittedByCap = patchCandidates.length - selectedPatches.length;
+    const isPartial =
+      input.diffContext.filesTruncated ||
+      input.diffContext.patchesMissingCount > 0 ||
+      omittedByCap > 0 ||
+      files.some((f) => isLowSignalPatchFile(f.filename));
+
+    if (isPartial) {
+      diffIncompleteNote = input.diffContext.filesTruncated
+        ? `Diff information is partial: ${files.length} of ${totalFiles} changed files were retrieved (${selectedPatches.length} with code patches).`
+        : `Diff information is partial: all ${files.length} changed filenames were inspected, with code patches included for ${selectedPatches.length} files (remaining/lockfile/binary/ignore-rule patches omitted).`;
+      parts.push("", `Diff Status: ${diffIncompleteNote}`);
+    }
+  }
+
+  parts.push(
+    "",
+    'Output ONLY valid JSON with short plain-string items: {"overview":"...","keyChanges":["..."],"technicalDetails":["..."],"potentialRisks":["..."],"testingInfo":["..."]}'
+  );
+
+  return { prompt: parts.join("\n"), diffIncompleteNote };
+}
+
+function parseModelResponseText(
+  text: string,
+  provider: "ollama" | "openai" | "gemini",
+  model: string
+): PullRequestSummary {
+  const cleaned = text
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    const validated = validateSummary(parsed);
+    if (validated) {
+      return {
+        ...validated,
+        provider,
+        model,
+        generatedAt: new Date().toISOString(),
+      };
+    }
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      try {
+        const sliced = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+        const validated = validateSummary(sliced);
+        if (validated) {
+          return {
+            ...validated,
+            provider,
+            model,
+            generatedAt: new Date().toISOString(),
+          };
+        }
+      } catch {
+        // Ignore and fall back cleanly below
+      }
+    }
+  }
+
+  const overviewMatch = cleaned.match(/"overview"\s*:\s*"([^"]+)"/);
+  const fallbackText = overviewMatch?.[1]?.trim() || cleaned;
+
+  return {
+    overview: fallbackText,
+    keyChanges: [],
+    technicalDetails: [],
+    potentialRisks: [],
+    testingInfo: [],
+    provider,
+    model,
+    generatedAt: new Date().toISOString(),
+    rawText: fallbackText,
+  };
+}
+
+function containsFalseAddedArtifactClaim(
+  text: string,
+  hasNodeModules: boolean,
+  hasDotEnv: boolean
+): boolean {
+  const lower = text.toLowerCase();
+  const mentionsFalseNodeModules = !hasNodeModules && /\bnode_modules\b/.test(lower);
+  const mentionsFalseDotEnv =
+    !hasDotEnv && /(^|[\s,`'"(])\.env($|[\s,.'")\]])/.test(lower) && !/\.env\.example/.test(lower);
+
+  // Only flag when text claims these were added/included rather than merely mentioning gitignore rules
+  const claimsAdded = /\b(added|add|including|includes|created|committed)\b/.test(lower);
+  const clarifiesIgnoreRule = /\b(ignore|gitignore)\b/.test(lower);
+
+  if ((mentionsFalseNodeModules || mentionsFalseDotEnv) && claimsAdded && !clarifiesIgnoreRule) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeTextClaim(
+  text: string,
+  hasNodeModules: boolean,
+  hasDotEnv: boolean
+): string {
+  if (!containsFalseAddedArtifactClaim(text, hasNodeModules, hasDotEnv)) {
+    return text;
+  }
+
+  let updated = text;
+  if (!hasNodeModules) {
+    updated = updated.replace(/,?\s*\bnode_modules\b\/?/gi, "");
+  }
+  if (!hasDotEnv) {
+    updated = updated.replace(/,?\s*(?<![\w.])\.env(?![\w.])/gi, "");
+  }
+  updated = updated.replace(/\s{2,}/g, " ").replace(/,\s*,/g, ",").replace(/including\s*,/gi, "including").trim();
+  return updated;
+}
+
+function verifyAndFinalizeSummary(
+  summary: PullRequestSummary,
+  diffContext: PullRequestDiffContext | null | undefined,
+  diffIncompleteNote: string | null
+): PullRequestSummary {
+  const filenames = (diffContext?.files ?? []).map((file) => file.filename);
+  const hasNodeModules = filenames.some(
+    (name) => name === "node_modules" || name.startsWith("node_modules/")
+  );
+  const hasDotEnv = filenames.some((name) => name === ".env" || name.endsWith("/.env"));
+
+  const filterAndClean = (items: string[]): string[] =>
+    items
+      .map((item) => sanitizeTextClaim(item, hasNodeModules, hasDotEnv))
+      .filter((item) => item.length > 0 && !containsFalseAddedArtifactClaim(item, hasNodeModules, hasDotEnv));
+
+  const overview = sanitizeTextClaim(summary.overview, hasNodeModules, hasDotEnv);
+  const keyChanges = filterAndClean(summary.keyChanges);
+  const technicalDetails = filterAndClean(summary.technicalDetails);
+  const potentialRisks = filterAndClean(summary.potentialRisks);
+  const testingInfo = filterAndClean(summary.testingInfo);
+
+  // Ensure incomplete/partial diff disclosure is always explicitly surfaced
+  if (diffIncompleteNote) {
+    const alreadyDisclosed = [overview, ...technicalDetails].some((entry) =>
+      /\b(partial|incomplete|unavailable|omitted|truncated)\b/i.test(entry)
+    );
+    if (!alreadyDisclosed) {
+      technicalDetails.push(diffIncompleteNote);
+    }
+  }
+
+  return {
+    ...summary,
+    overview,
+    keyChanges,
+    technicalDetails,
+    potentialRisks,
+    testingInfo,
+  };
+}
+
+export async function generatePullRequestSummary(input: {
+  repository: string;
+  number: number;
+  title: string;
+  author?: string;
+  branch?: { head: string; base: string };
+  body?: string;
+  diffContext?: PullRequestDiffContext | null;
+}): Promise<{
+  summary: PullRequestSummary;
+  aiStatus: AiConnectionStatus;
+}> {
+  const aiStatus = await checkAiStatus();
+
+  if (!aiStatus.available || aiStatus.provider === "none" || !aiStatus.model) {
+    throw new Error(
+      aiStatus.error ||
+        "No AI integration is available. Start Ollama locally or configure OPENAI_API_KEY / GEMINI_API_KEY."
+    );
+  }
+
+  const { prompt, diffIncompleteNote } = buildPrompt(input);
+
+  if (aiStatus.provider === "openai") {
+    const apiKey = process.env.OPENAI_API_KEY!.trim();
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: aiStatus.model,
+        temperature: 0.2,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "system",
+            content: "You output valid JSON summarizing GitHub pull requests.",
+          },
+          { role: "user", content: prompt },
+        ],
+      }),
+      signal: AbortSignal.timeout(45000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`OpenAI API error (${response.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) {
+      throw new Error("OpenAI returned an empty summary response.");
+    }
+
+    const parsed = parseModelResponseText(content, "openai", aiStatus.model);
+    return {
+      summary: verifyAndFinalizeSummary(parsed, input.diffContext, diffIncompleteNote),
+      aiStatus,
+    };
+  }
+
+  if (aiStatus.provider === "gemini") {
+    const apiKey = process.env.GEMINI_API_KEY!.trim();
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiStatus.model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: "application/json",
+          },
+        }),
+        signal: AbortSignal.timeout(45000),
+      }
+    );
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Gemini API error (${response.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const data = (await response.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    };
+    const content = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    if (!content) {
+      throw new Error("Gemini returned an empty summary response.");
+    }
+
+    const parsed = parseModelResponseText(content, "gemini", aiStatus.model);
+    return {
+      summary: verifyAndFinalizeSummary(parsed, input.diffContext, diffIncompleteNote),
+      aiStatus,
+    };
+  }
+
+  // Ollama local HTTP API (bounded token budget + keep_alive for responsive CPU inference)
+  const baseUrl = (process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_URL).replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: aiStatus.model,
+      prompt,
+      format: "json",
+      stream: false,
+      keep_alive: "15m",
+      options: {
+        temperature: 0.1,
+        num_ctx: 2048,
+        num_predict: 260,
+      },
+    }),
+    signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Ollama API error (${response.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const data = (await response.json()) as { response?: string };
+  const content = data.response?.trim();
+  if (!content) {
+    throw new Error("Ollama returned an empty summary response.");
+  }
+
+  const parsed = parseModelResponseText(content, "ollama", aiStatus.model);
+  return {
+    summary: verifyAndFinalizeSummary(parsed, input.diffContext, diffIncompleteNote),
+    aiStatus,
+  };
+}
