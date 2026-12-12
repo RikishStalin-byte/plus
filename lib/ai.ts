@@ -7,7 +7,8 @@ import { validateSummary } from "./validators";
 const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
 const DEFAULT_OLLAMA_MODEL = "llama3";
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
-const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const DEPRECATED_GEMINI_MODELS = new Set(["gemini-2.5-flash"]);
 const OLLAMA_TIMEOUT_MS = 240000;
 const DISK_CACHE_PATH = path.join(process.cwd(), ".plus-cache", "summaries.json");
 
@@ -157,6 +158,27 @@ async function checkOllamaAvailability(): Promise<{
   }
 }
 
+/**
+ * Resolves the Gemini model name from `GEMINI_MODEL`, stripping any `models/` prefix
+ * and rejecting deprecated `gemini-2.5-flash` overrides in favor of `DEFAULT_GEMINI_MODEL`.
+ */
+export function resolveGeminiModel(rawModel: string | undefined): string {
+  const trimmed = rawModel?.trim();
+  if (!trimmed) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+
+  const normalized = trimmed.replace(/^models\//i, "").trim();
+  if (!normalized || DEPRECATED_GEMINI_MODELS.has(normalized.toLowerCase())) {
+    console.warn(
+      `Ignoring deprecated GEMINI_MODEL "${trimmed}"; falling back to "${DEFAULT_GEMINI_MODEL}".`
+    );
+    return DEFAULT_GEMINI_MODEL;
+  }
+
+  return normalized;
+}
+
 export async function checkAiStatus(): Promise<AiConnectionStatus> {
   const forcedProvider = process.env.AI_PROVIDER?.trim().toLowerCase();
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
@@ -193,7 +215,7 @@ export async function checkAiStatus(): Promise<AiConnectionStatus> {
     return {
       available: true,
       provider: "gemini",
-      model: process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL,
+      model: resolveGeminiModel(process.env.GEMINI_MODEL),
       missingConfig: [],
     };
   }
