@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  AiProviderError,
   checkAiStatus,
   generatePullRequestSummary,
   getCachedSummary,
   getInFlightSummaryMap,
+  sanitizeAiErrorMessage,
   setCachedSummary,
 } from "@/lib/ai";
 import { fetchPullRequestDiffContext } from "@/lib/github";
@@ -164,8 +166,29 @@ export async function POST(request: NextRequest) {
       { status: 200 }
     );
   } catch (error) {
-    const message =
+    if (error instanceof AiProviderError) {
+      return NextResponse.json<SummarizeApiResponse>(
+        {
+          ok: false,
+          repository,
+          number,
+          summary: null,
+          summaryStatus: "error",
+          error: {
+            code: error.code,
+            message: error.message,
+          },
+        },
+        { status: error.status }
+      );
+    }
+
+    const rawMessage =
       error instanceof Error ? error.message : "Failed to generate AI summary for pull request.";
+    const message =
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+        ? "AI summary request timed out. Please try again."
+        : sanitizeAiErrorMessage(rawMessage);
     return NextResponse.json<SummarizeApiResponse>(
       {
         ok: false,

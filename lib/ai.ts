@@ -9,6 +9,11 @@ const DEFAULT_OLLAMA_MODEL = "llama3";
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const DEPRECATED_GEMINI_MODELS = new Set(["gemini-2.5-flash"]);
+const GEMINI_MAX_ATTEMPTS = 3;
+const GEMINI_TOTAL_BUDGET_MS = 45000;
+const GEMINI_MIN_ATTEMPT_TIMEOUT_MS = 5000;
+const GEMINI_BASE_BACKOFF_MS = 800;
+const GEMINI_MAX_BACKOFF_MS = 6000;
 const OLLAMA_TIMEOUT_MS = 240000;
 const DISK_CACHE_PATH = path.join(process.cwd(), ".plus-cache", "summaries.json");
 
@@ -488,6 +493,222 @@ function verifyAndFinalizeSummary(
   };
 }
 
+export class AiProviderError extends Error {
+  status: number;
+  code: string;
+
+  constructor(message: string, options: { status: number; code: string }) {
+    super(message);
+    this.name = "AiProviderError";
+    this.status = options.status;
+    this.code = options.code;
+  }
+}
+
+export function sanitizeAiErrorMessage(message: string): string {
+  return message
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, "[REDACTED]")
+    .replace(/sk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
+    .replace(/github_pat_[A-Za-z0-9_]{10,}/g, "[REDACTED]")
+    .replace(/ghp_[A-Za-z0-9]{10,}/g, "[REDACTED]");
+}
+
+export interface GeminiPart {
+  text?: unknown;
+  thought?: unknown;
+}
+
+export interface GeminiGenerateContentResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiPart[];
+    };
+  }>;
+}
+
+/**
+ * Extracts the first non-thought text part from a Gemini generateContent response.
+ */
+export function extractGeminiResponseText(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null;
+  const candidates = (data as GeminiGenerateContentResponse).candidates;
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const parts = candidates[0]?.content?.parts;
+  if (!Array.isArray(parts)) return null;
+
+  for (const part of parts) {
+    if (!part || typeof part !== "object") continue;
+    if (part.thought === true) continue;
+    if (typeof part.text === "string" && part.text.trim().length > 0) {
+      return part.text.trim();
+    }
+  }
+
+  return null;
+}
+
+function isRetryableGeminiStatus(status: number): boolean {
+  return status === 429 || status === 503;
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const seconds = Number(headerValue.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(headerValue);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+function computeJitteredBackoffMs(attemptIndex: number, randomFn: () => number): number {
+  const expCap = Math.min(GEMINI_MAX_BACKOFF_MS, GEMINI_BASE_BACKOFF_MS * 2 ** attemptIndex);
+  return Math.round(expCap * (0.5 + 0.5 * randomFn()));
+}
+
+function createGeminiHttpError(status: number): AiProviderError {
+  if (status === 503) {
+    return new AiProviderError(
+      "Gemini is temporarily experiencing high demand. Please try again in a moment.",
+      { status: 503, code: "AI_TEMPORARILY_UNAVAILABLE" }
+    );
+  }
+  if (status === 429) {
+    return new AiProviderError(
+      "Gemini API rate limit reached. Please wait a moment and try again.",
+      { status: 429, code: "AI_RATE_LIMITED" }
+    );
+  }
+  if (status === 401 || status === 403) {
+    return new AiProviderError(
+      "Gemini API authentication failed. Verify GEMINI_API_KEY in server configuration.",
+      { status: 502, code: "AI_AUTH_ERROR" }
+    );
+  }
+  if (status === 404) {
+    return new AiProviderError(
+      "Configured Gemini model is unavailable. Verify GEMINI_MODEL in server configuration.",
+      { status: 502, code: "AI_MODEL_NOT_FOUND" }
+    );
+  }
+  if (status === 400) {
+    return new AiProviderError(
+      "Gemini rejected the summary request. Please check the request parameters and model configuration.",
+      { status: 502, code: "AI_BAD_REQUEST" }
+    );
+  }
+  return new AiProviderError(
+    `Gemini summary request failed (upstream status ${status}). Please try again.`,
+    { status: 502, code: "SUMMARIZATION_FAILED" }
+  );
+}
+
+export interface GeminiRequestOptions {
+  model: string;
+  apiKey: string;
+  prompt: string;
+  maxAttempts?: number;
+  totalBudgetMs?: number;
+  minAttemptTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
+  randomImpl?: () => number;
+}
+
+/**
+ * Calls Gemini `generateContent` with bounded exponential-backoff + jitter retries
+ * for transient 429 and 503 errors within the configured execution budget.
+ */
+export async function requestGeminiSummary(options: GeminiRequestOptions): Promise<unknown> {
+  const maxAttempts = options.maxAttempts ?? GEMINI_MAX_ATTEMPTS;
+  const totalBudgetMs = options.totalBudgetMs ?? GEMINI_TOTAL_BUDGET_MS;
+  const minAttemptTimeoutMs = options.minAttemptTimeoutMs ?? GEMINI_MIN_ATTEMPT_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const sleepImpl =
+    options.sleepImpl ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const nowImpl = options.nowImpl ?? (() => Date.now());
+  const randomImpl = options.randomImpl ?? (() => Math.random());
+
+  const deadlineMs = nowImpl() + totalBudgetMs;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(options.model)}:generateContent?key=${encodeURIComponent(options.apiKey)}`;
+  const payload = JSON.stringify({
+    contents: [{ parts: [{ text: options.prompt }] }],
+    generationConfig: {
+      responseMimeType: "application/json",
+    },
+  });
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const remainingMs = deadlineMs - nowImpl();
+    if (attempt > 0 && remainingMs < minAttemptTimeoutMs) {
+      break;
+    }
+
+    const attemptTimeoutMs = Math.max(minAttemptTimeoutMs, remainingMs);
+    const response = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+      signal: AbortSignal.timeout(attemptTimeoutMs),
+    });
+
+    if (response.ok) {
+      return response.json();
+    }
+
+    // Drain body without forwarding raw upstream payloads or secrets to clients
+    await response.text().catch(() => "");
+
+    if (!isRetryableGeminiStatus(response.status)) {
+      console.error("Gemini request failed with non-retryable status", {
+        status: response.status,
+        model: options.model,
+      });
+      throw createGeminiHttpError(response.status);
+    }
+
+    if (attempt + 1 >= maxAttempts) {
+      console.error("Gemini request exhausted retries", {
+        status: response.status,
+        attempts: attempt + 1,
+        model: options.model,
+      });
+      throw createGeminiHttpError(response.status);
+    }
+
+    const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+    const delayMs =
+      retryAfterMs !== null ? retryAfterMs : computeJitteredBackoffMs(attempt, randomImpl);
+    const remainingAfterFailure = deadlineMs - nowImpl();
+
+    if (remainingAfterFailure - delayMs < minAttemptTimeoutMs) {
+      console.error("Gemini retry skipped due to execution budget", {
+        status: response.status,
+        attempts: attempt + 1,
+        model: options.model,
+      });
+      throw createGeminiHttpError(response.status);
+    }
+
+    console.warn("Retrying Gemini request after transient error", {
+      status: response.status,
+      attempt: attempt + 1,
+      delayMs,
+      model: options.model,
+    });
+    await sleepImpl(delayMs);
+  }
+
+  throw createGeminiHttpError(503);
+}
+
 export async function generatePullRequestSummary(input: {
   repository: string;
   number: number;
@@ -556,35 +777,18 @@ export async function generatePullRequestSummary(input: {
 
   if (aiStatus.provider === "gemini") {
     const apiKey = process.env.GEMINI_API_KEY!.trim();
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiStatus.model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: "application/json",
-          },
-        }),
-        signal: AbortSignal.timeout(45000),
-      }
-    );
+    const data = await requestGeminiSummary({
+      model: aiStatus.model,
+      apiKey,
+      prompt,
+    });
 
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Gemini API error (${response.status}): ${errText.slice(0, 200)}`);
-    }
-
-    const data = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const content = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    const content = extractGeminiResponseText(data);
     if (!content) {
-      throw new Error("Gemini returned an empty summary response.");
+      throw new AiProviderError("Gemini returned an empty summary response.", {
+        status: 502,
+        code: "AI_EMPTY_RESPONSE",
+      });
     }
 
     const parsed = parseModelResponseText(content, "gemini", aiStatus.model);
